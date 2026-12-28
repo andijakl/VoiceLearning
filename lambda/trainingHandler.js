@@ -169,7 +169,7 @@ module.exports.chooseCourse = async function chooseCourse(intent, context) {
 
 module.exports.handleAnswer = async function handleAnswer(intent, context) {
     const { session, language } = context;
-    const { answer, isSkip, spoken } = answerParser.parseAnswer(intent, session.questionType, session.possibleAnswersString.split("|"), language);
+    const { answer, isSkip, spoken } = answerParser.parseAnswer(intent, session.questionType, session.possibleAnswersString.split("|").map(util.toPlainText), language);
     if (isSkip) {
         return await module.exports.skipQuestion(context);
     }

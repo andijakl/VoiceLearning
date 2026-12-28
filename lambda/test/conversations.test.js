@@ -312,6 +312,11 @@ test("special characters result in valid SSML", async () => {
     assert.match((await skill.intent("AMAZON.RepeatIntent")).speech, /&lt;p&gt; &amp; &lt;audio/);
 });
 
+test("answers with speech markup can be answered with their text", async () => {
+    const { skill } = await startTraining({ questions: question("What defines styles?", "HTML|<sub alias=\"Cascading Style Sheets\">CSS</sub>|SQL", 2) });
+    assert.match((await skill.intent("AnswerTextIntent", "CSS")).speech, /answer 2: <sub alias="Cascading Style Sheets">CSS<\/sub>\. Congratulations/);
+});
+
 test("answers by touch, ignoring taps on outdated questions", async () => {
     const { skill } = await startTraining();
     const firstToken = skill.token;

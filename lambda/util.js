@@ -82,24 +82,98 @@ module.exports.capitalizeFirstLetter = function capitalizeFirstLetter(string) {
     return string.charAt(0).toUpperCase() + string.slice(1);
 };
 
-// SSML tags that may be used in texts. Tags that also exist in HTML (like <p> or <audio>) are left out
-// on purpose: in questions about web technologies, these are content and not markup.
-const SSML_TAG = /<\/?(?:break|say-as|lang|voice|phoneme|prosody|emphasis|amazon:[a-z-]+|alexa:[a-z-]+)(?:\s[^<>]*)?\/?>/g;
+// SSML elements that can be used in texts, with the condition their attributes have to fulfill.
+// Some of them also exist in HTML. In questions about web technologies, these can be part of the content.
+// The condition is chosen so that typical HTML, like <sub> without alias, is not treated as SSML.
+const hasAttribute = name => attributes => attributes.includes(` ${name}=`);
+const hasNoAttributes = attributes => attributes.trim() === "";
+const SSML_ELEMENTS = {
+    "say-as": hasAttribute("interpret-as"),
+    "lang": hasAttribute("xml:lang"),
+    "voice": hasAttribute("name"),
+    "phoneme": hasAttribute("ph"),
+    "prosody": () => true,
+    "emphasis": () => true,
+    "sub": hasAttribute("alias"),
+    "w": hasAttribute("role"),
+    "p": hasNoAttributes,
+    "s": hasNoAttributes
+};
+// Elements without content
+const SSML_EMPTY_ELEMENTS = {
+    "break": () => true,
+    "audio": attributes => /\ssrc=["'](?:soundbank|https):\/\//.test(attributes)
+};
+// Groups: slash of end tags, name, attributes, slash of empty elements
+const TAG = /<(\/?)([a-z][a-z:-]*)((?:\s+[\w:-]+=(?:"[^"<]*"|'[^'<]*'))*)\s*(\/?)>/g;
+
+function escapeAmpersands(text) {
+    return text.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/gi, "&amp;");
+}
 
 function escapeXml(text) {
-    return text.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/gi, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    return escapeAmpersands(text).replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function isSsmlElement(name, attributes, isEmpty) {
+    if (/^(?:amazon|alexa):/.test(name)) {
+        return true;
+    }
+    const elements = isEmpty ? SSML_EMPTY_ELEMENTS : SSML_ELEMENTS;
+    return Object.prototype.hasOwnProperty.call(elements, name) && elements[name](attributes);
+}
+
+// Find all tags that belong to complete and correctly nested SSML elements
+function findSsmlTags(text) {
+    const ssmlTags = [];
+    const openTags = [];
+    for (const match of text.matchAll(TAG)) {
+        const [tag, endSlash, name, attributes, emptySlash] = match;
+        const position = { start: match.index, end: match.index + tag.length };
+        if (endSlash) {
+            const openIndex = openTags.findLastIndex(openTag => openTag.name === name);
+            if (openIndex >= 0) {
+                ssmlTags.push(openTags[openIndex].position, position);
+                // Tags in between have not been closed, so they are not complete
+                openTags.length = openIndex;
+            }
+        } else if (isSsmlElement(name, attributes, emptySlash !== "")) {
+            if (emptySlash) {
+                ssmlTags.push(position);
+            } else {
+                openTags.push({ name, position });
+            }
+        }
+    }
+    return ssmlTags.sort((a, b) => a.start - b.start);
+}
+
+function convertText(text, convertContent, convertTag) {
+    let result = "";
+    let end = 0;
+    for (const tag of findSsmlTags(text)) {
+        result += convertContent(text.slice(end, tag.start)) + convertTag(text.slice(tag.start, tag.end));
+        end = tag.end;
+    }
+    return result + convertContent(text.slice(end));
 }
 
 /**
  * Convert text to valid SSML. Texts come from the database and from what users say, so they can contain
  * characters like & or < that would otherwise make the whole response invalid and end the session.
+ * Complete SSML elements are kept. To talk about a complete element like <p>text</p>, write &lt;p&gt;.
  */
 module.exports.toSpeech = function toSpeech(text) {
-    const tags = text.match(SSML_TAG) || [];
-    return text.split(SSML_TAG).map((part, i) => escapeXml(part) + (tags[i] || "")).join("");
+    return convertText(text, escapeXml, escapeAmpersands);
 };
 
 // Text for the screen: without SSML, and escaped as APL would otherwise interpret tags like <b>
 module.exports.toDisplayText = function toDisplayText(text) {
-    return escapeXml(text.replace(SSML_TAG, ""));
+    return convertText(text, escapeXml, () => "");
+};
+
+// Text without SSML and escaped characters
+module.exports.toPlainText = function toPlainText(text) {
+    return convertText(text, content => content, () => "")
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&amp;/g, "&");
 };
