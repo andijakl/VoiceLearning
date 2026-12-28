@@ -53,7 +53,8 @@ module.exports.getApiSlots = (handlerInput) => {
 };
 
 module.exports.isAplSupported = function isAplSupported(handlerInput) {
-    return Alexa.getSupportedInterfaces(handlerInput.requestEnvelope)["Alexa.Presentation.APL"];
+    const supportedInterfaces = Alexa.getSupportedInterfaces(handlerInput.requestEnvelope);
+    return Boolean(supportedInterfaces && supportedInterfaces["Alexa.Presentation.APL"]);
 };
 
 module.exports.addAplIfSupported = function addAplIfSupported(handlerInput, token, document, data = {}) {
@@ -79,4 +80,26 @@ module.exports.getAplADirective = function getAplADirective(token, document, dat
 
 module.exports.capitalizeFirstLetter = function capitalizeFirstLetter(string) {
     return string.charAt(0).toUpperCase() + string.slice(1);
+};
+
+// SSML tags that may be used in texts. Tags that also exist in HTML (like <p> or <audio>) are left out
+// on purpose: in questions about web technologies, these are content and not markup.
+const SSML_TAG = /<\/?(?:break|say-as|lang|voice|phoneme|prosody|emphasis|amazon:[a-z-]+|alexa:[a-z-]+)(?:\s[^<>]*)?\/?>/g;
+
+function escapeXml(text) {
+    return text.replace(/&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);)/gi, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/**
+ * Convert text to valid SSML. Texts come from the database and from what users say, so they can contain
+ * characters like & or < that would otherwise make the whole response invalid and end the session.
+ */
+module.exports.toSpeech = function toSpeech(text) {
+    const tags = text.match(SSML_TAG) || [];
+    return text.split(SSML_TAG).map((part, i) => escapeXml(part) + (tags[i] || "")).join("");
+};
+
+// Text for the screen: without SSML, and escaped as APL would otherwise interpret tags like <b>
+module.exports.toDisplayText = function toDisplayText(text) {
+    return escapeXml(text.replace(SSML_TAG, ""));
 };

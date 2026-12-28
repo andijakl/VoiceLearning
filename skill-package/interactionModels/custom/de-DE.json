@@ -67,7 +67,15 @@
             "Ich wähle {numericAnswer}",
             "Ich denke {numericAnswer}",
             "{numericAnswer}",
-            "Meine Antwort ist {numericAnswer}"
+            "Meine Antwort ist {numericAnswer}",
+            "Antwort {numericAnswer}",
+            "Antwort Nummer {numericAnswer}",
+            "Nummer {numericAnswer}",
+            "Option {numericAnswer}",
+            "Ich glaube {numericAnswer}",
+            "Ich denke es ist {numericAnswer}",
+            "Ich nehme {numericAnswer}",
+            "Ich würde sagen {numericAnswer}"
           ]
         },
         {
@@ -85,7 +93,12 @@
             "Lehrveranstaltung fortsetzen",
             "Noch einmal",
             "Noch ein Training starten",
-            "Noch ein Training"
+            "Noch ein Training",
+            "Weitermachen",
+            "Mach weiter",
+            "Training fortsetzen",
+            "Das Training fortsetzen",
+            "Den Kurs fortsetzen"
           ]
         },
         {
@@ -109,7 +122,7 @@
             "Welche Lehrveranstaltungen stehen zur Verfügung",
             "Bitte starte ein anderes Training",
             "Bitte starte einen anderen Kurs",
-            "Ich würde gerne einen andernen Kurs starten",
+            "Ich würde gerne einen anderen Kurs starten",
             "Starte ein anderes Training",
             "Starte einen anderen Kurs",
             "Welche Trainings kann ich machen",
@@ -118,7 +131,12 @@
             "Welche Kurse kann ich machen",
             "Welche Lehrveranstaltungen kann ich machen",
             "Welche Trainings hast du",
-            "Welche Kurse sind verfügbar"
+            "Welche Kurse sind verfügbar",
+            "Anderer Kurs",
+            "Einen anderen Kurs",
+            "Anderen Kurs starten",
+            "Einen anderen Kurs starten",
+            "Ein anderes Training"
           ]
         },
         {
@@ -141,12 +159,54 @@
             "Ich denke es ist {TrueFalse}",
             "Die Antwort ist {TrueFalse}",
             "{TrueFalse}",
-            "Es ist {TrueFalse}"
+            "Es ist {TrueFalse}",
+            "Ich glaube {TrueFalse}",
+            "Ich glaube das ist {TrueFalse}",
+            "Ich denke das ist {TrueFalse}",
+            "Ich würde sagen {TrueFalse}"
           ]
         },
         {
           "name": "AMAZON.RepeatIntent",
           "samples": []
+        },
+        {
+          "slots": [
+            {
+              "name": "answerText",
+              "type": "AnswerText"
+            }
+          ],
+          "name": "AnswerTextIntent",
+          "samples": [
+            "{answerText}",
+            "Die Antwort ist {answerText}",
+            "Es ist {answerText}",
+            "Das ist {answerText}",
+            "Ich denke {answerText}",
+            "Ich glaube {answerText}",
+            "Ich wähle {answerText}",
+            "Ich nehme {answerText}",
+            "Ich würde sagen {answerText}"
+          ]
+        },
+        {
+          "slots": [],
+          "name": "SkipQuestionIntent",
+          "samples": [
+            "Überspringen",
+            "Frage überspringen",
+            "Diese Frage überspringen",
+            "Überspringe die Frage",
+            "Nächste Frage",
+            "Weiß ich nicht",
+            "Ich weiß nicht",
+            "Ich weiß es nicht",
+            "Das weiß ich nicht",
+            "Keine Ahnung",
+            "Ich habe keine Ahnung",
+            "Ich bin nicht sicher"
+          ]
         }
       ],
       "types": [
@@ -193,18 +253,79 @@
                 "synonyms": [
                   "ungültig",
                   "nicht korrekt",
-                  "unkorrekt"
+                  "unkorrekt",
+                  "nicht richtig",
+                  "nicht wahr",
+                  "unwahr",
+                  "stimmt nicht"
                 ],
                 "value": "falsch"
-              }
+              },
+              "id": "false"
             },
             {
               "name": {
-                "value": "wahr"
-              }
+                "value": "wahr",
+                "synonyms": [
+                  "richtig",
+                  "korrekt",
+                  "stimmt",
+                  "zutreffend"
+                ]
+              },
+              "id": "true"
             }
           ],
           "name": "TrueFalse"
+        },
+        {
+          "name": "AnswerText",
+          "values": [
+            {
+              "id": "1",
+              "name": {
+                "value": "die erste",
+                "synonyms": [
+                  "erste",
+                  "die erste Antwort",
+                  "erstens"
+                ]
+              }
+            },
+            {
+              "id": "2",
+              "name": {
+                "value": "die zweite",
+                "synonyms": [
+                  "zweite",
+                  "die zweite Antwort",
+                  "zweitens"
+                ]
+              }
+            },
+            {
+              "id": "3",
+              "name": {
+                "value": "die dritte",
+                "synonyms": [
+                  "dritte",
+                  "die dritte Antwort",
+                  "drittens"
+                ]
+              }
+            },
+            {
+              "id": "4",
+              "name": {
+                "value": "die vierte",
+                "synonyms": [
+                  "vierte",
+                  "die vierte Antwort",
+                  "viertens"
+                ]
+              }
+            }
+          ]
         }
       ],
       "invocationName": "voice learning",
