@@ -18,7 +18,13 @@ The current beta version of the skill is online and can be installed on any Alex
 
 ## Setup instructions
 
-Coming soon!
+Requirements: the [ASK CLI](https://developer.amazon.com/en-US/docs/alexa/smapi/ask-cli-intro.html) and Node.js 22 or newer.
+
+* **Lambda runtime:** use `nodejs24.x` (or `nodejs22.x`), configured as `runtime` in `ask-resources.json`.
+* **Tests:** run `npm test` in the `lambda` directory. It simulates conversations based on the interaction models, without accessing AWS.
+* **Deployment:** the code and the interaction models belong together. `deploy-code.bat` only updates the Lambda function; use `ask deploy` to also update the interaction models.
+* **Local debugging:** use `debugHandler` as `--handlerName` for the Alexa Skills Kit debugger in Visual Studio Code.
+* **Finding out why users leave:** the Lambda logs in CloudWatch contain `Session ended` with the reason and the state of the conversation, as well as `Not understood` for intents that did not fit.
 
 ## Related Information
 

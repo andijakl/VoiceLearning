@@ -3,714 +3,382 @@
 
 // TODO: maybe add dynamic entities, see: https://developer.amazon.com/en-US/docs/alexa/custom-skills/use-dynamic-entities-for-customized-interactions.html
 // https://github.com/alexa-samples/dynamic-entities-demo
-// Or the Amazon.Search entity type: https://developer.amazon.com/en-US/docs/alexa/custom-skills/built-in-intent-library.html#search
+// This would improve how well Alexa recognizes course names and the text of the possible answers.
 
 const Alexa = require("ask-sdk-core");
-const i18next = require("i18next");
-//const sprintf = require("sprintf-js").sprintf;
-const sprintf = require("i18next-sprintf-postprocessor");
-//const util = require("./util");
-const { DynamoDbPersistenceAdapter } = require("ask-sdk-dynamodb-persistence-adapter");
-// Make sure the Dynamo DB persistence is always in the same region by providing an own instance
-const AWS = require("aws-sdk");
-AWS.config.update({ region: "eu-west-1" });
-const dynamoDBInstance = new AWS.DynamoDB({ apiVersion: "latest" });
-const persistenceAdapter = new DynamoDbPersistenceAdapter({
-    // Disable process not defined warning
-    // eslint-disable-next-line no-undef
-    tableName: process.env.DYNAMODB_TABLE_NAME || "Learning-Assistant",
-    dynamoDBClient: dynamoDBInstance
-});
+const i18next = require("i18next").createInstance();
 const config = require("./config.js");
+const util = require("./util.js");
+const answerParser = require("./answerParser.js");
 const trainingHandler = require("./trainingHandler.js");
 const dbHandler = require("./dbHandler.js");
 const uiHandler = require("./uiHandler.js");
+const PersistenceAdapter = require("./persistenceAdapter.js");
+const { startTimeLimit } = require("./dbClient.js");
 
 const languageStrings = {
     "en": require("./i18n/en"),
     "de": require("./i18n/de"),
 };
+const FALLBACK_LANGUAGE = "en";
+
+i18next.init({
+    lng: FALLBACK_LANGUAGE,
+    fallbackLng: FALLBACK_LANGUAGE,
+    resources: languageStrings,
+    interpolation: { escapeValue: false }
+});
+
+// End the session if this many requests in a row failed, instead of asking the user to try again forever
+const MAX_ERRORS = 2;
+
+// Intents that can contain an answer or the choice of a course. Which one of them Alexa selects
+// for short phrases is not reliable, so they are all treated the same.
+const ANSWER_INTENTS = ["AMAZON.YesIntent", "AMAZON.NoIntent", "TrueFalseAnswerIntent", "NumericAnswerIntent",
+    "AnswerTextIntent", "ChooseCourseIntent"];
 
 // -------------------------------------------------------------------
-// Launch intent handler
+// Utility functions
+
+function getLanguage(handlerInput) {
+    const language = (handlerInput.requestEnvelope.request.locale || "").substring(0, 2);
+    return Object.prototype.hasOwnProperty.call(languageStrings, language) ? language : FALLBACK_LANGUAGE;
+}
+
+function getSession(handlerInput) {
+    return handlerInput.requestEnvelope.session ? handlerInput.attributesManager.getSessionAttributes() : {};
+}
+
+function isIntent(handlerInput, ...intentNames) {
+    return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
+        && intentNames.includes(Alexa.getIntentName(handlerInput.requestEnvelope));
+}
+
+function isInState(handlerInput, state) {
+    return getSession(handlerInput).state === state;
+}
+
+/**
+ * Create a function for a request handler, which loads and saves the attributes and builds the response.
+ * @param {function(Object): Promise<Object>} getResponse - Receives the context, returns
+ * { speakOutput, repromptOutput, notUnderstood, endSession }. For everything except speakOutput, the default is fine.
+ */
+function createHandle(getResponse) {
+    return async handlerInput => {
+        const session = getSession(handlerInput);
+        const persistent = await handlerInput.attributesManager.getPersistentAttributes();
+        trainingHandler.initializeUser(persistent);
+        const context = {
+            handlerInput,
+            session,
+            persistent,
+            userId: Alexa.getUserId(handlerInput.requestEnvelope),
+            language: getLanguage(handlerInput)
+        };
+
+        const response = await getResponse(context);
+
+        const repromptOutput = response.repromptOutput || response.speakOutput;
+        session.repromptOutput = repromptOutput;
+        session.errorCount = 0;
+        if (response.notUnderstood) {
+            session.notUnderstoodCount = (session.notUnderstoodCount || 0) + 1;
+            // If asked to repeat, only repeat the question and not that something was not understood
+            session.speakOutput = repromptOutput;
+        } else {
+            session.notUnderstoodCount = 0;
+            session.speakOutput = response.speakOutput;
+        }
+        if (!response.dataDeleted) {
+            trainingHandler.rememberTraining(context);
+            await savePersistentAttributes(handlerInput, persistent);
+        }
+
+        handlerInput.responseBuilder.speak(util.toSpeech(response.speakOutput));
+        if (response.endSession) {
+            return handlerInput.responseBuilder.withShouldEndSession(true).getResponse();
+        }
+        return handlerInput.responseBuilder.reprompt(util.toSpeech(repromptOutput)).getResponse();
+    };
+}
+
+async function savePersistentAttributes(handlerInput, persistent) {
+    try {
+        handlerInput.attributesManager.setPersistentAttributes(persistent);
+        await handlerInput.attributesManager.savePersistentAttributes();
+    } catch (error) {
+        // The session attributes are sufficient to continue the conversation
+        console.error(`Unable to save persistent attributes: ${error.message}`);
+    }
+}
+
+// -------------------------------------------------------------------
+// Launch
 
 const LaunchRequestHandler = {
     canHandle(handlerInput) {
         return Alexa.getRequestType(handlerInput.requestEnvelope) === "LaunchRequest";
     },
-    async handle(handlerInput) {
-        let responseBuilder = handlerInput.responseBuilder;
-        let speakOutput = null;
-        let repromptOutput = null;
+    handle: createHandle(async context => {
+        const { handlerInput, session, persistent, language } = context;
+        const t = handlerInput.t;
         let welcomeBack = false;
         let availableTrainings = null;
+        let response;
 
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-
-        // Reset saved reprompt output
-        sessionAttributes.repromptOutput = null;
-
-        if (!config.useStudentName) {
-            // Do not ask for student name
-            if (persistentAttributes.currentTrainingName !== undefined && persistentAttributes.currentTrainingName !== null
-                && persistentAttributes.currentTrainingName !== "") {
-                welcomeBack = true;
-                // User has already started a training - ask to resume
-                const speakQuestion = handlerInput.t("WELCOME_PERSONALIZED_REPROMPT_NONAME", {
-                    currentTrainingName: persistentAttributes.currentTrainingName
-                });
-                speakOutput = handlerInput.t("WELCOME_PERSONALIZED_NONAME", {
-                    prompt: speakQuestion
-                });
-                repromptOutput = speakQuestion;
-                sessionAttributes.state = config.states.CHOOSE_COURSE;
-            } else {
-                // User has not started a course yet - treat as a new user!
-                let numTrainings = 0;
-                ({ numTrainings, availableTrainings } = await dbHandler.getTrainingNamesForSpeech(getMainLanguage(), handlerInput.t("AVAILABLE_COURSES_OR")));
-                speakOutput = handlerInput.t((numTrainings === 1) ? "WELCOME_ONECOURSE_NONAME" : "WELCOME_NONAME", {
-                    availableTrainings: availableTrainings
-                });
-                repromptOutput = handlerInput.t((numTrainings === 1) ? "WELCOME_ONECOURSE_REPROMPT_NONAME" : "WELCOME_REPROMPT_NONAME", {
-                    availableTrainings: availableTrainings
-                });
-                // Initialize new user
-                trainingHandler.initializeUser(sessionAttributes, persistentAttributes);
-                sessionAttributes.state = config.states.CHOOSE_COURSE;
-            }
+        if (config.useStudentName && !persistent.studentName) {
+            session.state = config.states.STUDENT_NAME;
+            response = { speakOutput: t("WELCOME"), repromptOutput: t("WELCOME_REPROMPT") };
+        } else if (config.useStudentName || persistent.currentTrainingName) {
+            // User has already started a training - ask to resume
+            welcomeBack = true;
+            session.state = config.states.CHOOSE_COURSE;
+            session.prompt = config.prompts.RESUME;
+            const prompt = config.useStudentName ?
+                t("WELCOME_PERSONALIZED_REPROMPT") :
+                t("WELCOME_PERSONALIZED_REPROMPT_NONAME", { currentTrainingName: persistent.currentTrainingName });
+            const speakOutput = config.useStudentName ?
+                t("WELCOME_PERSONALIZED", { studentName: persistent.studentName, prompt }) :
+                t("WELCOME_PERSONALIZED_NONAME", { prompt });
+            response = { speakOutput, repromptOutput: prompt };
         } else {
-            // Use student name
-            if (persistentAttributes.studentName) {
-                welcomeBack = true;
-                // TODO: Check if there is a course to resume!
-                const speakQuestion = handlerInput.t("WELCOME_PERSONALIZED_REPROMPT");
-                speakOutput = handlerInput.t("WELCOME_PERSONALIZED", {
-                    studentName: persistentAttributes.studentName,
-                    prompt: speakQuestion
-                });
-                repromptOutput = speakQuestion;
-                sessionAttributes.state = config.states.CHOOSE_COURSE;
-            } else {
-                speakOutput = handlerInput.t("WELCOME");
-                repromptOutput = handlerInput.t("WELCOME_REPROMPT");
-                // Initialize new user
-                trainingHandler.initializeUser(sessionAttributes, persistentAttributes);
-                sessionAttributes.state = config.states.STUDENT_NAME;
+            // User has not started a course yet - treat as a new user!
+            const trainings = await dbHandler.getTrainingNamesForSpeech(language, t("AVAILABLE_COURSES_OR"));
+            if (trainings.numTrainings === 0) {
+                return { speakOutput: t("NO_COURSES_AVAILABLE"), endSession: true };
             }
+            availableTrainings = trainings.availableTrainings;
+            const isSingle = trainings.numTrainings === 1;
+            session.state = config.states.CHOOSE_COURSE;
+            session.prompt = isSingle ? config.prompts.START_SINGLE : config.prompts.CHOOSE;
+            response = {
+                speakOutput: t(isSingle ? "WELCOME_ONECOURSE_NONAME" : "WELCOME_NONAME", { availableTrainings }),
+                repromptOutput: t(isSingle ? "WELCOME_ONECOURSE_REPROMPT_NONAME" : "WELCOME_REPROMPT_NONAME", { availableTrainings })
+            };
         }
 
-        repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-        uiHandler.showWelcomeUi(welcomeBack, availableTrainings, persistentAttributes.finishedTrainings, persistentAttributes.totalQuestionsAsked, handlerInput);
-
-        return responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+        uiHandler.showWelcomeUi(welcomeBack, availableTrainings, persistent.finishedTrainings, persistent.totalQuestionsAsked, handlerInput);
+        return response;
+    })
 };
+
 // -------------------------------------------------------------------
-// Config Intent Handlers
+// Training
 
-
-/*
-const StudentNameIntentHandler = {
+const TrainingAnswerHandler = {
     canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "StudentNameIntent"
-            //&& Alexa.getDialogState(handlerInput.requestEnvelope) === "COMPLETED"
-            && sessionAttributes.state == config.states.STUDENT_NAME;
+        return isIntent(handlerInput, ...ANSWER_INTENTS) && isInState(handlerInput, config.states.TRAINING);
     },
-    async handle(handlerInput) {
-        // Get Slots
-        const studentName = Alexa.getSlotValue(handlerInput.requestEnvelope, "StudentName");
+    handle: createHandle(context =>
+        trainingHandler.handleAnswer(context.handlerInput.requestEnvelope.request.intent, context))
+};
 
-        let speakOutput = null;
-        let repromptOutput = null;
+const SkipQuestionIntentHandler = {
+    canHandle(handlerInput) {
+        return isIntent(handlerInput, "SkipQuestionIntent") && isInState(handlerInput, config.states.TRAINING);
+    },
+    handle: createHandle(trainingHandler.skipQuestion)
+};
 
-        // Get attributes
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
+// -------------------------------------------------------------------
+// Choose and resume courses
 
-        if (sessionAttributes.state !== config.states.STUDENT_NAME) {
-            // TODO handle case where we did not ask for the name
-            speakOutput = handlerInput.t("ERROR_STUDENT_NAME_WHEN_NOT_EXPECTED");
-            if (sessionAttributes.repromptOutput !== null) {
-                speakOutput += " " + sessionAttributes.repromptOutput;
-                repromptOutput = sessionAttributes.repromptOutput;
+// Answers outside of a training: yes / no, or the choice of a course
+const ChoiceHandler = {
+    canHandle(handlerInput) {
+        return isIntent(handlerInput, ...ANSWER_INTENTS)
+            && !isInState(handlerInput, config.states.TRAINING)
+            && !isInState(handlerInput, config.states.STUDENT_NAME);
+    },
+    handle: createHandle(async context => {
+        const { handlerInput, session, language } = context;
+        const intent = handlerInput.requestEnvelope.request.intent;
+        const isYes = answerParser.parseYesNo(intent, language, session.prompt === config.prompts.CONFIRM_DELETE);
+        if (isYes !== null) {
+            return await handleYesNo(isYes, context);
+        }
+        if (session.prompt === config.prompts.CONFIRM_DELETE) {
+            return await trainingHandler.handleNotUnderstood(context);
+        }
+        if (session.prompt === config.prompts.RESUME) {
+            // "The last one" or "another one"
+            const isResume = answerParser.parseResume(intent, language);
+            if (isResume !== null) {
+                return await handleYesNo(isResume, context);
             }
-        } else {
-            // Update attributes
-            sessionAttributes.state = config.states.CHOOSE_COURSE;
-            persistentAttributes.studentName = studentName;
-
-            const availableTrainings = await dbHandler.getTrainingNamesForSpeech(getMainLanguage(), handlerInput.t("AVAILABLE_COURSES_OR"));
-            speakOutput = handlerInput.t("AVAILABLE_COURSES", {
-                studentName: studentName,
-                availableTrainings: availableTrainings
-            });
-            speakOutput = handlerInput.t("AVAILABLE_COURSES_REPROMPT", {
-                availableTrainings: availableTrainings
-            });
         }
-
-        repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-};
-*/
-
-const ChooseCourseIntentHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "ChooseCourseIntent"
-            && sessionAttributes.state == config.states.CHOOSE_COURSE;
-    },
-    async handle(handlerInput) {
-        // Get Slots
-        const trainingNameSlot = Alexa.getSlot(handlerInput.requestEnvelope, "course");
-        // Get actual main slot value, not the spoken synonym
-        const userTrainingName = getCanonicalSlot(trainingNameSlot);
-
-        let { speakOutput, repromptOutput } = await handleChooseCourse(userTrainingName, handlerInput);
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+        return await trainingHandler.chooseCourse(intent, context);
+    })
 };
 
-// Provide value 1 for parameter userTrainingName if there is only one available course and we should start that one.
-async function handleChooseCourse(userTrainingName, handlerInput) {
-    let speakOutput = null;
-    let repromptOutput = null;
-
-    // Get attributes
-    const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-    const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-    const userId = Alexa.getUserId(handlerInput.requestEnvelope);
-
-    //console.log("User selected training: " + userTrainingName);
-
-    if (userTrainingName === undefined || userTrainingName === null) {
-        speakOutput = handlerInput.t("ERROR_COURSE_NOT_UNDERSTOOD");
-        const { availableTrainings } = await dbHandler.getTrainingNamesForSpeech(getMainLanguage(), handlerInput.t("AVAILABLE_COURSES_OR"));
-        repromptOutput = handlerInput.t("AVAILABLE_COURSES_REPROMPT", {
-            availableTrainings: availableTrainings
-        });
-        speakOutput += " " + repromptOutput;
-    } else {
-        // Match slot value with available courses and get its ID from the DB
-        const selectedTrainingInfo = await trainingHandler.selectTraining(userTrainingName, persistentAttributes, getMainLanguage());
-        if (selectedTrainingInfo !== null) {
-            // Training selected successfully
-            let introOutput = handlerInput.t("SELECTED_COURSE_START_TRAINING", {
-                currentTrainingName: persistentAttributes.currentTrainingName
-            });
-            // Get question
-            ({ speakOutput, repromptOutput } = await trainingHandler.startNewTraining(userId, sessionAttributes, persistentAttributes, handlerInput, getMainLanguage()));
-            speakOutput = introOutput + " " + speakOutput;
-        } else {
-            // Unable to match slot to training in DB
-            speakOutput = handlerInput.t("ERROR_COURSE_NOT_FOUND", {
-                userTrainingName: userTrainingName
-            });
-            const { availableTrainings } = await dbHandler.getTrainingNamesForSpeech(getMainLanguage(), handlerInput.t("AVAILABLE_COURSES_OR"));
-            repromptOutput = handlerInput.t("AVAILABLE_COURSES_REPROMPT", {
-                availableTrainings: availableTrainings
-            });
-            speakOutput += " " + repromptOutput;
+async function handleYesNo(isYes, context) {
+    const { handlerInput, session, persistent, language } = context;
+    const t = handlerInput.t;
+    switch (session.prompt) {
+    case config.prompts.CONFIRM_DELETE:
+        return isYes ? await deleteData(context) : await trainingHandler.askForCourse(context, t("DELETE_DATA_CANCELLED"));
+    case config.prompts.TRAIN_AGAIN:
+        return isYes ?
+            await trainingHandler.restartTraining(context) :
+            { speakOutput: t("TRAINING_FINISHED_NO_RESTART"), endSession: true };
+    case config.prompts.RESUME:
+        // "No" means that the user would like to start another course
+        return isYes && persistent.currentTrainingName ?
+            await trainingHandler.resumeTraining(context) :
+            await trainingHandler.askForCourse(context);
+    default:
+        if (isYes) {
+            const trainings = await dbHandler.getTrainingList(language);
+            // With multiple courses, "yes" does not tell which one to start
+            return trainings.length === 1 ?
+                await trainingHandler.startTraining(trainings[0], "SELECTED_COURSE_START_TRAINING", context) :
+                await trainingHandler.askForCourse(context);
         }
+        return { speakOutput: t("DOES_NOT_WANT_TO_TRAIN"), endSession: true };
     }
-
-    repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-    return { speakOutput, repromptOutput };
 }
-
 
 const ListCoursesIntentHandler = {
     canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "ListCoursesIntent"
-            && sessionAttributes.state !== config.states.TRAINING;
+        return isIntent(handlerInput, "ListCoursesIntent") && !isInState(handlerInput, config.states.TRAINING);
     },
-    async handle(handlerInput) {
-        let speakOutput = null;
-        let repromptOutput = null;
-
-        // Get attributes
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        //const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-
-        const trainingNames = await dbHandler.getTrainingNames(getMainLanguage());
-        const availableTrainings = await dbHandler.getTrainingNamesForSpeechListAvailable(trainingNames, handlerInput.t("AVAILABLE_COURSES_OR"));
-        speakOutput = handlerInput.t("AVAILABLE_COURSES_LIST", {
-            availableTrainings: availableTrainings
-        });
-
-        // Keep reprompt output from previous question
-        repromptOutput = sessionAttributes.repromptOutput;
-
-        if (sessionAttributes.state !== config.states.CHOOSE_COURSE) {
-            // Only add the reprompt output if we're not in the choose course state.
-            // If we're in that state, the skill is waiting for a cource choice already,
-            // which would result in listing the courses twice if the user is asking
-            // for available courses at that point.
-            speakOutput += " " + repromptOutput;
-        } else {
-            // Show UI only if we're in the choose course state
-            uiHandler.showChooseCourseUi(trainingNames, handlerInput);
-        }
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+    handle: createHandle(context => trainingHandler.askForCourse(context, null, "AVAILABLE_COURSES_LIST"))
 };
 
 const ResumeCourseIntentHandler = {
     canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "ResumeCourseIntent"
-            && (sessionAttributes.state == config.states.CHOOSE_COURSE
-                || sessionAttributes.state == config.states.FINISHED);
+        return isIntent(handlerInput, "ResumeCourseIntent") && !isInState(handlerInput, config.states.TRAINING);
     },
-    async handle(handlerInput) {
-        let speakOutput = null;
-        let repromptOutput = null;
-
-        // Get attributes
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-        const userId = Alexa.getUserId(handlerInput.requestEnvelope);
-
-        if (sessionAttributes.state === config.states.CHOOSE_COURSE) {
-            if (persistentAttributes.currentTrainingName !== undefined && persistentAttributes.currentTrainingName !== null
-                && persistentAttributes.currentTrainingName !== "") {
-                // Able to resume
-                let introOutput = handlerInput.t("RESUMING_COURSE_START_TRAINING", {
-                    currentTrainingName: persistentAttributes.currentTrainingName
-                });
-                ({ speakOutput, repromptOutput } = await trainingHandler.startNewTraining(userId, sessionAttributes, persistentAttributes, handlerInput, getMainLanguage()));
-                speakOutput = introOutput + " " + speakOutput;
-            } else {
-                // No course startet yet - can not resume
-                speakOutput = handlerInput.t("ERROR_RESUME_NO_COURSE_STARTED");
-                if (sessionAttributes.repromptOutput !== null) {
-                    speakOutput += " " + sessionAttributes.repromptOutput;
-                    repromptOutput = sessionAttributes.repromptOutput;
-                }
-            }
-        } else if (sessionAttributes.state === config.states.FINISHED) {
-            // Training is finished and user said resume
-            // Start training again
-            let introOutput = handlerInput.t("RESTART_COURSE_START_TRAINING", {
-                currentTrainingName: persistentAttributes.currentTrainingName
-            });
-            ({ speakOutput, repromptOutput } = await trainingHandler.startNewTraining(userId, sessionAttributes, persistentAttributes, handlerInput, getMainLanguage()));
-            speakOutput = introOutput + " " + speakOutput;
-        } else {
-            // Should only get here when in the state of choosing a course 
-            // (usually at the beginning or after a training is finished)
-            speakOutput = handlerInput.t("ERROR_RESUME_COURSE_WRONG_STATE");
-            if (sessionAttributes.repromptOutput !== null) {
-                speakOutput += " " + sessionAttributes.repromptOutput;
-                repromptOutput = sessionAttributes.repromptOutput;
-            }
+    handle: createHandle(async context => {
+        const { handlerInput, session, persistent } = context;
+        if (!persistent.currentTrainingName) {
+            // No course started yet - can not resume
+            return await trainingHandler.askForCourse(context, handlerInput.t("ERROR_RESUME_NO_COURSE_STARTED"));
         }
-
-        repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-};
-
-
-// -------------------------------------------------------------------
-// APL Intent handlers
-const AplTrainingQuestionEventHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "Alexa.Presentation.APL.UserEvent"
-            && handlerInput.requestEnvelope.request.arguments[0] === "ListItemSelected"
-            && (sessionAttributes.state == config.states.TRAINING);
-    },
-    async handle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        const clickedListItemNum = handlerInput.requestEnvelope.request.arguments[1];
-        let speakOutput = null;
-        let repromptOutput = null;
-
-        if (sessionAttributes.questionType === config.questionType.YES_NO) {
-            // Yes / true & no / false handling is centralized as these
-            // answers have similar meaning in the quiz context.
-            const isYes = clickedListItemNum === 1;
-            ({ speakOutput, repromptOutput } = await HandleYesNoTrueFalse(isYes, handlerInput));
-        } else {
-            // Handle multiple choice / numeric answers
-            ({ speakOutput, repromptOutput } = await HandleNumericAnswer(clickedListItemNum, handlerInput));
-        }
-
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-};
-
-
-const AplChooseCourseEventHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "Alexa.Presentation.APL.UserEvent"
-            && handlerInput.requestEnvelope.request.arguments[0] === "ListItemSelected"
-            && (sessionAttributes.state == config.states.CHOOSE_COURSE);
-    },
-    async handle(handlerInput) {
-        const clickedListItemNum = handlerInput.requestEnvelope.request.arguments[1];
-
-        const trainingNames = await dbHandler.getTrainingNames(getMainLanguage());
-        const userTrainingName = trainingNames[clickedListItemNum - 1];
-
-        let { speakOutput, repromptOutput } = await handleChooseCourse(userTrainingName, handlerInput);
-
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-};
-
-const AplTrainAgainEventHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "Alexa.Presentation.APL.UserEvent"
-            && handlerInput.requestEnvelope.request.arguments[0] === "trainAgain"
-            && (sessionAttributes.state == config.states.FINISHED);
-    },
-    async handle(handlerInput) {
-        const isYes = handlerInput.requestEnvelope.request.arguments[1] === 1;
-
-        let { speakOutput, repromptOutput } = await HandleYesNoTrueFalse(isYes, handlerInput);
-
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .withShouldEndSession(!isYes)
-            .getResponse();
-    }
+        // If the training is finished, the user wants to train again
+        return session.state === config.states.FINISHED ?
+            await trainingHandler.restartTraining(context) :
+            await trainingHandler.resumeTraining(context);
+    })
 };
 
 // -------------------------------------------------------------------
-// Training intent handlers
+// Touch events from the screen (APL)
 
-const YesNoIntentHandler = {
+const AplUserEventHandler = {
     canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && (Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.YesIntent"
-                || Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.NoIntent")
-            && (sessionAttributes.state == config.states.CHOOSE_COURSE
-                || sessionAttributes.state == config.states.TRAINING
-                || sessionAttributes.state == config.states.FINISHED);
+        return Alexa.getRequestType(handlerInput.requestEnvelope) === "Alexa.Presentation.APL.UserEvent";
     },
-    async handle(handlerInput) {
-        const isYes = Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.YesIntent";
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        let speakOutput = null;
-        let repromptOutput = null;
+    handle: createHandle(async context => {
+        const { handlerInput, session, persistent, language } = context;
+        const { token, arguments: [action, value] = [] } = handlerInput.requestEnvelope.request;
+        const number = Number(value);
 
-        if (sessionAttributes.state === config.states.CHOOSE_COURSE) {
-            if (isYes) {
-                // User said yes to starting the only available course
-                ({ speakOutput, repromptOutput } = await handleChooseCourse(1, handlerInput));
-            } else {
-                // User doesn't want to start a course
-                speakOutput = handlerInput.t("DOES_NOT_WANT_TO_TRAIN");
-                return handlerInput.responseBuilder
-                    .speak(speakOutput)
-                    .withShouldEndSession(true)
-                    .getResponse();
+        // Screens still show the question after the session timed out
+        if (!session.state && persistent.activeTraining
+            && token === uiHandler.getQuestionToken(persistent.activeTraining.questionId)) {
+            trainingHandler.restoreTraining(context);
+        }
 
+        if (action === "ListItemSelected" && session.state === config.states.TRAINING
+            && token === uiHandler.getQuestionToken(session.questionId)) {
+            return await trainingHandler.handleSelectedAnswer(number, context);
+        }
+        if (action === "ListItemSelected" && token === config.aplTokens.CHOOSE_COURSE
+            && session.state !== config.states.TRAINING) {
+            const training = (await dbHandler.getTrainingList(language))[number - 1];
+            if (training) {
+                return await trainingHandler.startTraining(training, "SELECTED_COURSE_START_TRAINING", context);
             }
-        } else {
-            // Yes / true & no / false handling is centralized as these
-            // answers have similar meaning in the quiz context.
-            ({ speakOutput, repromptOutput } = await HandleYesNoTrueFalse(isYes, handlerInput));
         }
-
-        // User does not want to continue after the last question
-        if (repromptOutput === config.DO_NOT_CONTINUE) {
-            return handlerInput.responseBuilder
-                .speak(speakOutput)
-                .withShouldEndSession(true)
-                .getResponse();
+        if (action === "trainAgain" && (session.state === config.states.FINISHED || !session.state)
+            && (persistent.currentTrainingName || number !== 1)) {
+            session.prompt = config.prompts.TRAIN_AGAIN;
+            return await handleYesNo(number === 1, context);
         }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+        // Tapped on a screen that is outdated, for example twice on the same answer
+        return session.state ? repeatPrompt(context) : await trainingHandler.askForCourse(context);
+    })
 };
 
-
-const TrueFalseIntentHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "TrueFalseAnswerIntent"
-            && sessionAttributes.state == config.states.TRAINING;
-    },
-    async handle(handlerInput) {
-        const trueFalseAnswerSlot = Alexa.getSlot(handlerInput.requestEnvelope, "TrueFalse");
-
-        //console.log("slot value: " + trueFalseAnswerSlot);
-        // Get actual main slot value, not the spoken synonym
-        const trueFalseAnswer = getCanonicalSlot(trueFalseAnswerSlot);
-        //console.log("Canonical: " + trueFalseAnswer);
-
-        const isYes = trueFalseAnswer.localeCompare("true", undefined, { sensitivity: "accent" }) === 0;
-
-        // Yes / true & no / false handling is centralized as these
-        // answers have similar meaning in the quiz context.
-        let { speakOutput, repromptOutput } = await HandleYesNoTrueFalse(isYes, handlerInput);
-
-        // User does not want to continue after the last question
-        if (repromptOutput === config.DO_NOT_CONTINUE) {
-            return handlerInput.responseBuilder
-                .speak(speakOutput)
-                .withShouldEndSession(true)
-                .getResponse();
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-};
-
-async function HandleYesNoTrueFalse(isYes, handlerInput) {
-    // Get attributes
-    const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-    const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-    const userId = Alexa.getUserId(handlerInput.requestEnvelope);
-
-    let { speakOutput, repromptOutput } = await trainingHandler.handleYesNoIntent(isYes, userId, sessionAttributes, persistentAttributes, handlerInput, getMainLanguage());
-
-    repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-    return { speakOutput, repromptOutput };
-}
-
-
-
-const NumericAnswerIntentHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "NumericAnswerIntent"
-            && sessionAttributes.state == config.states.TRAINING;
-    },
-    async handle(handlerInput) {
-        // Get attributes
-        const numericAnswer = Alexa.getSlotValue(handlerInput.requestEnvelope, "numericAnswer");
-
-        let { speakOutput, repromptOutput } = await HandleNumericAnswer(numericAnswer, handlerInput);
-
-        // User does not want to continue after the last question
-        if (repromptOutput === config.DO_NOT_CONTINUE) {
-            return handlerInput.responseBuilder
-                .speak(speakOutput)
-                .withShouldEndSession(true)
-                .getResponse();
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
-
-};
-
-
-async function HandleNumericAnswer(numericAnswer, handlerInput) {
-    // Get attributes
-    const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-    const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-    const userId = Alexa.getUserId(handlerInput.requestEnvelope);
-
-    // Handle numeric answer, which corresponds to the answer number
-    let { speakOutput, repromptOutput } = await trainingHandler.handleNumericIntent(numericAnswer, userId, sessionAttributes, persistentAttributes, handlerInput, getMainLanguage());
-
-    repromptOutput = await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
-
-    return { speakOutput, repromptOutput };
+// Ask the last question again
+function repeatPrompt({ handlerInput, session }) {
+    const prompt = session.state === config.states.TRAINING ? session.questionTextWithAnswers : session.repromptOutput;
+    return { speakOutput: prompt || handlerInput.t("GENERIC_REPROMPT") };
 }
 
 // -------------------------------------------------------------------
-// Utility functions
+// User data
 
-async function saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput) {
-    sessionAttributes.speakOutput = speakOutput;
-    if (!repromptOutput) {
-        repromptOutput = speakOutput;
-    }
-
-    // Save state
-    if (repromptOutput === config.DO_NOT_CONTINUE) {
-        sessionAttributes.repromptOutput = null;
-    } else {
-        sessionAttributes.repromptOutput = repromptOutput;
-    }
-    handlerInput.attributesManager.setPersistentAttributes(persistentAttributes);
-    await handlerInput.attributesManager.savePersistentAttributes();
-    handlerInput.attributesManager.setSessionAttributes(sessionAttributes);
-
-    return repromptOutput;
-}
-
-// Get the "original" slot value, not the actual spoken synonym
-// From: https://stackoverflow.com/questions/59569514/how-do-i-get-the-canonical-slot-value-out-of-an-alexa-request
-const getCanonicalSlot = (slot) => {
-    if (slot.resolutions && slot.resolutions.resolutionsPerAuthority.length) {
-        for (let resolution of slot.resolutions.resolutionsPerAuthority) {
-            if (resolution.status && resolution.status.code === "ER_SUCCESS_MATCH") {
-                return resolution.values[0].value.name;
-            }
-        }
-    }
+const DeleteDataIntentHandler = {
+    canHandle(handlerInput) {
+        return isIntent(handlerInput, "DeleteDataIntent") && !isInState(handlerInput, config.states.TRAINING);
+    },
+    handle: createHandle(async ({ handlerInput, session }) => {
+        // Can't be undone, so make sure that Alexa didn't misunderstand the user
+        session.state = config.states.CHOOSE_COURSE;
+        session.prompt = config.prompts.CONFIRM_DELETE;
+        return { speakOutput: handlerInput.t("DELETE_DATA_CONFIRM") };
+    })
 };
+
+async function deleteData({ handlerInput, userId }) {
+    await dbHandler.deleteAnswersForUser(userId);
+    await handlerInput.attributesManager.deletePersistentAttributes();
+    return { speakOutput: handlerInput.t("DELETE_DATA_CONFIRMED"), endSession: true, dataDeleted: true };
+}
 
 // -------------------------------------------------------------------
 // Generic input handlers
-const DeleteDataIntentHandler = {
-    canHandle(handlerInput) {
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "DeleteDataIntent"
-            && (sessionAttributes.state == config.states.CHOOSE_COURSE
-                || sessionAttributes.state == config.states.FINISHED);
-    },
-    async handle(handlerInput) {
-        await handlerInput.attributesManager.deletePersistentAttributes();
-
-        const speakOutput = handlerInput.t("DELETE_DATA_CONFIRMED");
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .withShouldEndSession(true)
-            .getResponse();
-    }
-};
 
 const HelpIntentHandler = {
     canHandle(handlerInput) {
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.HelpIntent";
+        return isIntent(handlerInput, "AMAZON.HelpIntent");
     },
-    async handle(handlerInput) {
-        // Get attributes
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        //const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-        let speakOutput = handlerInput.t("HELP_PROMPT");
-        let specificOutput = null;
-
-        // Add specific help text for the current state
-        if (sessionAttributes.state === config.states.CHOOSE_COURSE) {
-            specificOutput = handlerInput.t("HELP_STATE_CHOOSE_COURSE");
-        } else if (sessionAttributes.state === config.states.TRAINING) {
-            specificOutput = handlerInput.t("HELP_STATE_TRAINING");
-        } else if (sessionAttributes.state === config.states.FINISHED) {
-            specificOutput = handlerInput.t("HELP_STATE_FINISHED");
+    handle: createHandle(async context => {
+        const { handlerInput, session } = context;
+        const t = handlerInput.t;
+        const helpOutput = t("HELP_PROMPT") + " ";
+        if (session.state === config.states.TRAINING) {
+            // The help text is long, so repeat what the question was
+            return {
+                speakOutput: `${helpOutput}${t("HELP_STATE_TRAINING")} ${session.questionTextWithAnswers}`,
+                repromptOutput: session.questionTextWithAnswers
+            };
         }
-        if (specificOutput !== null) {
-            speakOutput += " " + specificOutput;
+        if (session.state === config.states.FINISHED) {
+            session.prompt = config.prompts.TRAIN_AGAIN;
+            return { speakOutput: helpOutput + t("HELP_STATE_FINISHED"), repromptOutput: t("TRAINING_RESTART_PROMPT") };
         }
-
-        let repromptOutput = (specificOutput !== null ? specificOutput + " " : "") + handlerInput.t("GENERIC_REPROMPT");
-        if (sessionAttributes.repromptOutput) {
-            repromptOutput = sessionAttributes.repromptOutput;
-        }
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+        return await trainingHandler.askForCourse(context, helpOutput + t("HELP_STATE_CHOOSE_COURSE"));
+    })
 };
-
 
 const RepeatIntentHandler = {
     canHandle(handlerInput) {
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.RepeatIntent";
+        // Continuing isn't possible within a training: the user most likely waits for the question
+        return isIntent(handlerInput, "AMAZON.RepeatIntent")
+            || (isIntent(handlerInput, "ResumeCourseIntent") && isInState(handlerInput, config.states.TRAINING));
     },
-    async handle(handlerInput) {
-        // Get attributes
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        // Ensure speakOutput and repromptOutput have default values if not set
-        let speakOutput = sessionAttributes.speakOutput;
-        let repromptOutput = sessionAttributes.repromptOutput;
-
-        // If there is no speakOutput, let the fallback handler take over
-        if (!speakOutput) {
-            const intentName = Alexa.getIntentName(handlerInput.requestEnvelope);
-            ({ speakOutput, repromptOutput } = await trainingHandler.handleFallbackIntent(true, handlerInput, intentName));
+    handle: createHandle(async context => {
+        const { session } = context;
+        if (session.state === config.states.TRAINING) {
+            return repeatPrompt(context);
         }
-
-        // If there is no repromptOutput, use the speakOutput
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+        return session.speakOutput ?
+            { speakOutput: session.speakOutput, repromptOutput: session.repromptOutput } :
+            await trainingHandler.askForCourse(context);
+    })
 };
 
 const CancelAndStopIntentHandler = {
     canHandle(handlerInput) {
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && (Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.CancelIntent"
-                || Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.StopIntent");
+        return isIntent(handlerInput, "AMAZON.CancelIntent", "AMAZON.StopIntent", "AMAZON.NavigateHomeIntent");
     },
-    async handle(handlerInput) {
-        let repromptOutput = null;
-        const sessionAttributes = handlerInput.attributesManager.getSessionAttributes();
-        const persistentAttributes = await handlerInput.attributesManager.getPersistentAttributes();
-        sessionAttributes.state = config.states.CHOOSE_COURSE;
-        const speakOutput = handlerInput.t("EXIT");
-        await saveAttributes(speakOutput, repromptOutput, sessionAttributes, persistentAttributes, handlerInput);
+    handle(handlerInput) {
+        // An active training is already saved, so the user can continue it later
         return handlerInput.responseBuilder
-            .speak(speakOutput)
+            .speak(util.toSpeech(handlerInput.t("EXIT")))
             .withShouldEndSession(true)
             .getResponse();
     }
@@ -721,135 +389,109 @@ const SessionEndedRequestHandler = {
         return Alexa.getRequestType(handlerInput.requestEnvelope) === "SessionEndedRequest";
     },
     handle(handlerInput) {
-        // Any cleanup logic goes here.
+        // The skill can't respond anymore, but the reason shows why users leave the conversation
+        const { reason, error } = handlerInput.requestEnvelope.request;
+        const { state, questionType } = getSession(handlerInput);
+        console.log("Session ended: " + JSON.stringify({ reason, error, state, questionType }));
         return handlerInput.responseBuilder.getResponse();
     }
 };
 
-const FallbackIntentHandler = {
-    canHandle(handlerInput) {
-        return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest"
-            && Alexa.getIntentName(handlerInput.requestEnvelope) === "AMAZON.FallbackIntent";
-    },
-    async handle(handlerInput) {
-        const intentName = Alexa.getIntentName(handlerInput.requestEnvelope);
-        let { speakOutput, repromptOutput } = await trainingHandler.handleFallbackIntent(true, handlerInput, intentName);
-
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    },
-};
-
-// Got an intent that shouldn't have been triggered because
-// the skill is in a different state.
-// But Alexa is quite sure about that triggered intent.
-// Log the issue and reprompt the user, hoping to get the expected answer next time.
-const IntentReflectorHandler = {
+// The fallback intent, as well as all intents that are not expected in the current state.
+// Has to be the last handler.
+const NotUnderstoodHandler = {
     canHandle(handlerInput) {
         return Alexa.getRequestType(handlerInput.requestEnvelope) === "IntentRequest";
     },
-    async handle(handlerInput) {
-        const intentName = Alexa.getIntentName(handlerInput.requestEnvelope);
-        let { speakOutput, repromptOutput } = await trainingHandler.handleFallbackIntent(false, handlerInput, intentName);
-
-        if (!repromptOutput) {
-            repromptOutput = speakOutput;
-        }
-        return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(repromptOutput)
-            .getResponse();
-    }
+    handle: createHandle(async context => {
+        const { handlerInput, session } = context;
+        console.log(`Not understood: ${Alexa.getIntentName(handlerInput.requestEnvelope)}. State: ${session.state}.`);
+        return await trainingHandler.handleNotUnderstood(context);
+    })
 };
 
-// Generic error handling to capture any syntax or routing errors. If you receive an error
-// stating the request handler chain is not found, you have not implemented a handler for
-// the intent being invoked or included it in the skill builder below.
+// -------------------------------------------------------------------
+// Error handling
+
 const ErrorHandler = {
     canHandle() {
         return true;
     },
     handle(handlerInput, error) {
-        console.error(`Error handled: ${error.message}`);
-        console.error("Error stack", JSON.stringify(error.stack));
-        console.error("Error", JSON.stringify(error));
-        let speakOutput = handlerInput.t("ERROR");
-        if (error.stack) {
-            speakOutput += " " + error.stack;
+        console.error(`Error handled: ${error.message}`, error.stack);
+        const { request, session } = handlerInput.requestEnvelope;
+        if (!session || !(request.type === "LaunchRequest" || request.type === "IntentRequest"
+            || request.type === "Alexa.Presentation.APL.UserEvent")) {
+            // The skill can't talk to the user in this case
+            return handlerInput.responseBuilder.getResponse();
         }
 
+        // Go back to the state before this request, so that the user can simply try again
+        const previousSession = { ...session.attributes };
+        previousSession.errorCount = (previousSession.errorCount || 0) + 1;
+        handlerInput.attributesManager.setSessionAttributes(previousSession);
+
+        const t = handlerInput.t;
+        if (previousSession.errorCount >= MAX_ERRORS) {
+            return handlerInput.responseBuilder
+                .speak(util.toSpeech(t("ERROR_REPEATED")))
+                .withShouldEndSession(true)
+                .getResponse();
+        }
+        const prompt = previousSession.repromptOutput || t("GENERIC_REPROMPT");
         return handlerInput.responseBuilder
-            .speak(speakOutput)
-            .reprompt(speakOutput)
+            .speak(util.toSpeech(t("ERROR") + " " + prompt))
+            .reprompt(util.toSpeech(prompt))
             .getResponse();
     }
 };
 
-
-const LocalizationInterceptor = {
-    process(handlerInput) {
-        i18next.use(sprintf)
-            .init({
-                lng: handlerInput.requestEnvelope.request.locale,
-                fallbackLng: "en", // fallback to EN if locale doesn't exist
-                overloadTranslationOptionHandler: sprintf.overloadTranslationOptionHandler,
-                resources: languageStrings,
-                returnObjects: true
-            });
-
-        handlerInput.t = (key, opts) => {
-            const value = i18next.t(key, { ...{ interpolation: { escapeValue: false } }, ...opts });
-            if (Array.isArray(value)) {
-                return value[Math.floor(Math.random() * value.length)]; // return a random element from the array
-            } else {
-                return value;
-            }
-        };
+const TimeLimitInterceptor = {
+    process() {
+        startTimeLimit();
     }
 };
 
-function getMainLanguage() {
-    return (i18next.resolvedLanguage) ? i18next.resolvedLanguage.substring(0, 2) : "en";
-}
+const LocalizationInterceptor = {
+    process(handlerInput) {
+        handlerInput.t = i18next.getFixedT(getLanguage(handlerInput));
+    }
+};
 
-exports.handler = Alexa.SkillBuilders.custom()
+// -------------------------------------------------------------------
+// Skill setup
+
+const skillBuilder = Alexa.SkillBuilders.custom()
     .addRequestHandlers(
-        // Launch
         LaunchRequestHandler,
-        // Config
-        //StudentNameIntentHandler,
         // Training
-        NumericAnswerIntentHandler,
-        YesNoIntentHandler,
-        TrueFalseIntentHandler,
+        TrainingAnswerHandler,
+        SkipQuestionIntentHandler,
         // Course logic
-        ChooseCourseIntentHandler,
+        ChoiceHandler,
         ListCoursesIntentHandler,
         ResumeCourseIntentHandler,
         // Data handling
         DeleteDataIntentHandler,
         // APL
-        AplTrainingQuestionEventHandler,
-        AplChooseCourseEventHandler,
-        AplTrainAgainEventHandler,
+        AplUserEventHandler,
         // Generic Alexa
         HelpIntentHandler,
         RepeatIntentHandler,
         CancelAndStopIntentHandler,
         SessionEndedRequestHandler,
-        FallbackIntentHandler,
-        IntentReflectorHandler, // make sure IntentReflectorHandler is last so it doesn't override your custom intent handlers
+        NotUnderstoodHandler, // make sure this is last so it doesn't override the other intent handlers
     )
     .withPersistenceAdapter(
-        persistenceAdapter
+        new PersistenceAdapter(process.env.DYNAMODB_TABLE_NAME || "Learning-Assistant")
     )
-    .addErrorHandlers(
-        ErrorHandler,
-    )
-    .addRequestInterceptors(LocalizationInterceptor)
-    .lambda();
+    .addErrorHandlers(ErrorHandler)
+    .addRequestInterceptors(TimeLimitInterceptor, LocalizationInterceptor);
+
+const skill = skillBuilder.create();
+
+// Starting with Node.js 24, AWS Lambda only supports async handlers without callback parameter
+exports.handler = async (event, context) => skill.invoke(event, context);
+
+// The local debugger of the Alexa Skills Kit still needs a handler with callback
+exports.debugHandler = skillBuilder.lambda();

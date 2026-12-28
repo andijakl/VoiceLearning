@@ -65,7 +65,14 @@
             "I choose {numericAnswer}",
             "I think {numericAnswer}",
             "{numericAnswer}",
-            "My answer is {numericAnswer}"
+            "My answer is {numericAnswer}",
+            "Answer {numericAnswer}",
+            "Answer number {numericAnswer}",
+            "Number {numericAnswer}",
+            "Option {numericAnswer}",
+            "I think it is {numericAnswer}",
+            "I would say {numericAnswer}",
+            "I take {numericAnswer}"
           ]
         },
         {
@@ -82,7 +89,11 @@
             "Continue course",
             "Resume course",
             "Train again",
-            "Again"
+            "Again",
+            "Go on",
+            "Keep going",
+            "Resume the training",
+            "Continue the training"
           ]
         },
         {
@@ -102,7 +113,7 @@
           "slots": [],
           "name": "ListCoursesIntent",
           "samples": [
-            "Please start another tranining",
+            "Please start another training",
             "Please start another course",
             "I would like to start another course",
             "Start another training",
@@ -115,7 +126,12 @@
             "Which courses can I do",
             "Which trainings can I do",
             "Which trainings do you have",
-            "Which courses are available"
+            "Which courses are available",
+            "Another course",
+            "Another training",
+            "A different course",
+            "Choose another course",
+            "Start a different course"
           ]
         },
         {
@@ -137,12 +153,53 @@
             "I think it is {TrueFalse}",
             "The answer is {TrueFalse}",
             "{TrueFalse}",
-            "It is {TrueFalse}"
+            "It is {TrueFalse}",
+            "That is {TrueFalse}",
+            "That's {TrueFalse}",
+            "It's {TrueFalse}",
+            "I think that's {TrueFalse}",
+            "I would say {TrueFalse}"
           ]
         },
         {
           "name": "AMAZON.RepeatIntent",
           "samples": []
+        },
+        {
+          "slots": [
+            {
+              "name": "answerText",
+              "type": "AnswerText"
+            }
+          ],
+          "name": "AnswerTextIntent",
+          "samples": [
+            "{answerText}",
+            "The answer is {answerText}",
+            "It is {answerText}",
+            "I think it is {answerText}",
+            "I think {answerText}",
+            "I choose {answerText}",
+            "I would say {answerText}"
+          ]
+        },
+        {
+          "slots": [],
+          "name": "SkipQuestionIntent",
+          "samples": [
+            "Skip",
+            "Skip this question",
+            "Skip the question",
+            "Next",
+            "Next question",
+            "I don't know",
+            "I don't know the answer",
+            "I do not know",
+            "No idea",
+            "I have no idea",
+            "I'm not sure",
+            "Pass"
+          ]
         }
       ],
       "types": [
@@ -185,21 +242,76 @@
                   "invalid",
                   "not correct",
                   "incorrect",
-                  "wrong"
+                  "wrong",
+                  "not right",
+                  "untrue"
                 ],
                 "value": "false"
-              }
+              },
+              "id": "false"
             },
             {
               "name": {
                 "synonyms": [
-                  "valid"
+                  "valid",
+                  "right",
+                  "correct"
                 ],
                 "value": "true"
-              }
+              },
+              "id": "true"
             }
           ],
           "name": "TrueFalse"
+        },
+        {
+          "name": "AnswerText",
+          "values": [
+            {
+              "id": "1",
+              "name": {
+                "value": "the first one",
+                "synonyms": [
+                  "first",
+                  "the first",
+                  "the first answer"
+                ]
+              }
+            },
+            {
+              "id": "2",
+              "name": {
+                "value": "the second one",
+                "synonyms": [
+                  "second",
+                  "the second",
+                  "the second answer"
+                ]
+              }
+            },
+            {
+              "id": "3",
+              "name": {
+                "value": "the third one",
+                "synonyms": [
+                  "third",
+                  "the third",
+                  "the third answer"
+                ]
+              }
+            },
+            {
+              "id": "4",
+              "name": {
+                "value": "the fourth one",
+                "synonyms": [
+                  "fourth",
+                  "the fourth",
+                  "the fourth answer"
+                ]
+              }
+            }
+          ]
         }
       ],
       "invocationName": "voice learning",
